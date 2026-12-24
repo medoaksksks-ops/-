@@ -355,7 +355,8 @@ app.get('/', (req, res) => {
     <div class="card full">
       <h2>3. مشغل الفيديو (VdoCipher الرسمي)</h2>
       <p class="note">بيفتح المشغل الرسمي بنفس الـ OTP. لو الـ OTP لسه صالح هتشوف الفيديو يشتغل هنا.</p>
-      <button onclick="loadPlayer()">تشغيل الفيديو في المشغل</button>
+      <button onclick="loadPlayer()">تشغيل في المتصفح (iframe)</button>
+      <button class="sec" onclick="captureServer()" style="margin-top:8px">تشغيل على السيرفر + اعتراض المفاتيح</button>
       <div id="playerWrap" style="margin-top:12px;background:#000;border-radius:10px;overflow:hidden;aspect-ratio:16/9;display:none">
         <iframe id="playerFrame" style="width:100%;height:100%;border:0" allow="encrypted-media *; autoplay *; fullscreen *" allowfullscreen></iframe>
       </div>
@@ -418,6 +419,19 @@ async function doExtract(){
   show('extRes', d, r.ok);
   if(d.mpd) document.getElementById('mpd').value = d.mpd;
 }
+
+async function captureServer(){
+  show('playRes', {status:'running Chrome on server...'}, true);
+  const body = {
+    otp: otp.value.trim(),
+    playbackInfo: playbackInfo.value.trim(),
+    referer: referer.value.trim()
+  };
+  const r = await fetch('/api/capture',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  const d = await r.json();
+  show('playRes', d, r.ok);
+}
+
 function loadPlayer(){
   const o = otp.value.trim();
   const p = playbackInfo.value.trim();
@@ -446,6 +460,155 @@ loadCdms();
 </body>
 </html>`);
 });
+
+
+// ========== Chrome capture (spoof referer + intercept license) ==========
+app.post('/api/capture', async (req, res) => {
+  const { otp, playbackInfo, referer } = req.body || {};
+  if (!otp || !playbackInfo) {
+    return res.status(400).json({ success: false, error: 'otp + playbackInfo required' });
+  }
+
+  let browser = null;
+  const traffic = [];
+  const logs = [];
+
+  try {
+    const puppeteer = require('puppeteer-core');
+    const chromePath = process.env.CHROME_PATH || '/usr/bin/chromium';
+
+    browser = await puppeteer.launch({
+      executablePath: chromePath,
+      headless: true,
+      args: [
+        '--no-sandbox',
+        '--disable-setuid-sandbox',
+        '--disable-dev-shm-usage',
+        '--autoplay-policy=no-user-gesture-required',
+        '--disable-web-security',
+        '--allow-running-insecure-content',
+        '--use-fake-ui-for-media-stream',
+        '--disable-features=IsolateOrigins,site-per-process'
+      ]
+    });
+
+    const page = await browser.newPage();
+    await page.setUserAgent('Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Mobile Safari/537.36');
+    await page.setExtraHTTPHeaders({
+      'Accept-Language': 'ar-EG,ar;q=0.9,en;q=0.8'
+    });
+
+    await page.setRequestInterception(true);
+    page.on('request', (request) => {
+      const url = request.url();
+      const headers = Object.assign({}, request.headers());
+      // Force referer to bassthalk for player + license
+      if (url.includes('vdocipher.com') || url.includes('bassthalk')) {
+        headers['referer'] = referer || 'https://bassthalk.com/';
+        headers['origin'] = 'https://bassthalk.com';
+      }
+      request.continue({ headers }).catch(() => {});
+    });
+
+    page.on('response', async (response) => {
+      try {
+        const url = response.url();
+        if (url.includes('license.vdocipher.com') || url.includes('/auth') || url.includes('license64')) {
+          const status = response.status();
+          let body = null;
+          try {
+            const buf = await response.buffer();
+            body = {
+              length: buf.length,
+              b64: buf.toString('base64').slice(0, 500) + (buf.length > 375 ? '...' : ''),
+              isJson: false
+            };
+            try {
+              body.json = JSON.parse(buf.toString('utf8'));
+              body.isJson = true;
+            } catch (_) {}
+          } catch (_) {}
+          traffic.push({ type: 'license_response', url, status, body });
+          logs.push('LICENSE RESPONSE ' + status + ' ' + url);
+        }
+        if (url.includes('player.vdocipher.com') || url.includes('meta.vdocipher.com')) {
+          logs.push('HIT ' + response.status() + ' ' + url.slice(0, 120));
+        }
+      } catch (e) {
+        logs.push('resp err: ' + e.message);
+      }
+    });
+
+    page.on('console', (msg) => {
+      const t = msg.text();
+      if (/error|drm|widevine|license|key|fail/i.test(t)) logs.push('console: ' + t.slice(0, 200));
+    });
+
+    const playerUrl = 'https://player.vdocipher.com/v2/?otp=' + encodeURIComponent(otp) +
+      '&playbackInfo=' + encodeURIComponent(playbackInfo);
+
+    // Navigate with referer spoof via CDP
+    const client = await page.createCDPSession();
+    await client.send('Network.setExtraHTTPHeaders', {
+      headers: {
+        'Referer': referer || 'https://bassthalk.com/',
+        'Origin': 'https://bassthalk.com'
+      }
+    });
+
+    logs.push('goto ' + playerUrl.slice(0, 100));
+    await page.goto(playerUrl, { waitUntil: 'networkidle2', timeout: 60000, referer: referer || 'https://bassthalk.com/' });
+
+    // Wait for DRM / video element
+    await new Promise(r => setTimeout(r, 10000));
+
+    // Try to read video state
+    const videoState = await page.evaluate(() => {
+      const v = document.querySelector('video');
+      if (!v) return { hasVideo: false };
+      return {
+        hasVideo: true,
+        paused: v.paused,
+        currentTime: v.currentTime,
+        duration: v.duration,
+        readyState: v.readyState,
+        error: v.error ? { code: v.error.code, message: v.error.message } : null,
+        src: (v.currentSrc || '').slice(0, 120)
+      };
+    }).catch(e => ({ evalError: e.message }));
+
+    // Screenshot for proof
+    let screenshotB64 = null;
+    try {
+      const shot = await page.screenshot({ type: 'jpeg', quality: 40, encoding: 'base64' });
+      screenshotB64 = shot.slice(0, 200) + '...[truncated]';
+    } catch (_) {}
+
+    await browser.close();
+    browser = null;
+
+    res.json({
+      success: true,
+      videoState,
+      licenseTraffic: traffic,
+      logs: logs.slice(0, 40),
+      message: traffic.length
+        ? 'تم اعتراض ردود الـ license. المفاتيح المفكوكة محتاجة CDM L3 مطابق للجهاز اللي عمل الـ challenge.'
+        : 'المتصفح فتح المشغل. مفيش license response اتلقط — غالباً DRM اترفض أو الـ OTP خلص.',
+      note: 'Chrome على السيرفر بيستخدم CDM L3 بتاعه. لو VdoCipher قبل الجهاز، الفيديو يشتغل. استخراج المفاتيح النصية محتاج hook أعمق أو CDM L3 خارجي.'
+    });
+  } catch (err) {
+    if (browser) try { await browser.close(); } catch (_) {}
+    console.error('CAPTURE ERROR:', err);
+    res.status(500).json({
+      success: false,
+      error: err.message,
+      logs,
+      hint: 'تأكد إن Chromium موجود في الـ Docker image. Railway محتاج Dockerfile المحدّث.'
+    });
+  }
+});
+
 
 app.listen(PORT, '0.0.0.0', () => {
   console.log('VdoCipher Server on port', PORT);
