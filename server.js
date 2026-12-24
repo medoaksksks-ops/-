@@ -58,7 +58,24 @@ function buildToken({ otp, playbackInfo, referer, licenseRequest = null }) {
 }
 
 function getVideoId(playbackInfo) {
-  const decoded = JSON.parse(Buffer.from(playbackInfo, 'base64').toString());
+  if (!playbackInfo || typeof playbackInfo !== 'string') {
+    throw new Error('playbackInfo فاضي أو مش سترينج');
+  }
+  const clean = playbackInfo.trim().replace(/\s+/g, '');
+  let raw;
+  try {
+    raw = Buffer.from(clean, 'base64').toString('utf8');
+  } catch (e) {
+    throw new Error('playbackInfo مش base64 صالح');
+  }
+  if (!raw || !raw.trim()) throw new Error('playbackInfo فاضي بعد فك الـ base64');
+  let decoded;
+  try {
+    decoded = JSON.parse(raw);
+  } catch (e) {
+    throw new Error('فشل JSON.parse للـ playbackInfo. القيمة: ' + raw.slice(0, 120));
+  }
+  if (!decoded.videoId) throw new Error('مفيش videoId جوه playbackInfo: ' + JSON.stringify(decoded));
   return decoded.videoId;
 }
 
@@ -66,24 +83,64 @@ async function getMpd(videoId) {
   const headers = {
     'User-Agent': 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Mobile Safari/537.36',
     'Origin': 'https://player.vdocipher.com',
-    'Referer': 'https://player.vdocipher.com/'
+    'Referer': 'https://player.vdocipher.com/',
+    'Accept': 'application/json'
   };
-  const { data } = await axios.get(`https://dev.vdocipher.com/api/meta/${videoId}`, { headers, timeout: 20000 });
-  if (!data?.dash?.manifest) throw new Error('No MPD in meta response: ' + JSON.stringify(data).slice(0, 250));
-  return data.dash.manifest;
+  const url = `https://dev.vdocipher.com/api/meta/${videoId}`;
+  const res = await axios.get(url, {
+    headers,
+    timeout: 25000,
+    responseType: 'text',
+    validateStatus: () => true
+  });
+
+  if (res.status !== 200) {
+    throw new Error(`meta API status ${res.status}: ${String(res.data).slice(0, 300)}`);
+  }
+  if (!res.data || !String(res.data).trim()) {
+    throw new Error('meta API رجّع body فاضي');
+  }
+
+  let data;
+  try {
+    data = JSON.parse(res.data);
+  } catch (e) {
+    throw new Error('meta API مش JSON: ' + String(res.data).slice(0, 200));
+  }
+
+  if (!data?.dash?.manifest) {
+    throw new Error('مفيش dash.manifest في الرد: ' + JSON.stringify(data).slice(0, 300));
+  }
+
+  return {
+    mpd: data.dash.manifest,
+    licenseServer: data.dash?.licenseServers?.['com.widevine.alpha'] || 'https://license.vdocipher.com/auth4/wv/:authToken',
+    title: data.title || null,
+    duration: data.duration || null
+  };
 }
 
 async function getPssh(mpdUrl) {
-  const { data } = await axios.get(mpdUrl, { timeout: 20000 });
-  const match = data.match(/<cenc:pssh[^>]*>([^<]+)<\/cenc:pssh>/i) || data.match(/<pssh[^>]*>([^<]+)<\/pssh>/i);
-  if (!match) throw new Error('No PSSH found in MPD');
+  const res = await axios.get(mpdUrl, {
+    timeout: 25000,
+    responseType: 'text',
+    validateStatus: () => true,
+    headers: {
+      'User-Agent': 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Mobile Safari/537.36'
+    }
+  });
+  if (res.status !== 200) throw new Error(`MPD status ${res.status}`);
+  const body = String(res.data || '');
+  if (!body.trim()) throw new Error('MPD body فاضي');
+  const match = body.match(/<cenc:pssh[^>]*>([^<]+)<\/cenc:pssh>/i) || body.match(/<pssh[^>]*>([^<]+)<\/pssh>/i);
+  if (!match) throw new Error('مفيش PSSH في الـ MPD');
   return match[1].trim();
 }
 
 async function extractKeys({ otp, playbackInfo, referer, cdmPath }) {
   const videoId = getVideoId(playbackInfo);
-  const mpd = await getMpd(videoId);
-  const pssh = await getPssh(mpd);
+  const meta = await getMpd(videoId);
+  const pssh = await getPssh(meta.mpd);
   const baseToken = buildToken({ otp, playbackInfo, referer });
 
   let resolved = null;
@@ -93,11 +150,13 @@ async function extractKeys({ otp, playbackInfo, referer, cdmPath }) {
   return {
     success: true,
     videoId,
-    mpd,
+    title: meta.title,
+    duration: meta.duration,
+    mpd: meta.mpd,
     pssh,
     baseToken,
     referer: referer || 'https://bassthalk.com/',
-    licenseUrl: 'https://license.vdocipher.com/auth',
+    licenseUrl: meta.licenseServer,
     cdm: {
       path: resolved,
       exists: !!resolved,
@@ -106,12 +165,12 @@ async function extractKeys({ otp, playbackInfo, referer, cdmPath }) {
     },
     keys: null,
     message: resolved
-      ? 'CDM loaded (L1). Intermediate data ready. Full keys need an accepted L3 CDM or offline pywidevine + real device.'
+      ? 'CDM loaded (L1). Intermediate data ready. Full keys need an accepted L3 CDM.'
       : 'No CDM found. Intermediate data only.',
     howToFinish: [
       'pip install pywidevine',
-      'Use the PSSH below with a real L3 .wvd from KeyDive (phone)',
-      'Or paste content keys here in KID:KEY format to download'
+      'Use PSSH with real L3 .wvd from KeyDive',
+      'Or paste content keys (KID:KEY) in download box'
     ]
   };
 }
@@ -137,27 +196,33 @@ app.get('/api/cdms', (req, res) => {
 
 app.post('/api/extract', async (req, res) => {
   try {
-    const { otp, playbackInfo, referer, cdmFile } = req.body;
-    if (!otp || !playbackInfo) return res.status(400).json({ error: 'otp and playbackInfo required' });
+    const { otp, playbackInfo, referer, cdmFile } = req.body || {};
+    if (!otp || !playbackInfo) {
+      return res.status(400).json({
+        success: false,
+        error: 'otp and playbackInfo required',
+        received: { otp: !!otp, playbackInfo: !!playbackInfo, bodyKeys: Object.keys(req.body || {}) }
+      });
+    }
 
     const cdmPath = cdmFile
       ? path.join(UPLOADS, cdmFile)
       : DEFAULT_CDM;
 
     const result = await extractKeys({
-      otp,
-      playbackInfo,
-      referer: referer || 'https://bassthalk.com/',
+      otp: String(otp).trim(),
+      playbackInfo: String(playbackInfo).trim(),
+      referer: (referer || 'https://bassthalk.com/').trim(),
       cdmPath
     });
 
     res.json(result);
   } catch (err) {
-    console.error(err);
+    console.error('EXTRACT ERROR:', err.message);
     res.status(500).json({
       success: false,
       error: err.message,
-      hint: 'Need valid L3 CDM. This default is L1 (Hisense TV).'
+      hint: 'لو الخطأ عن playbackInfo → انسخه تاني من غير مسافات. لو عن meta/MPD → OTP ممكن يكون expired. الـ CDM الحالي L1.'
     });
   }
 });
@@ -276,9 +341,9 @@ app.get('/', (req, res) => {
     <div class="card">
       <h2>2. استخراج المفاتيح / MPD</h2>
       <label>OTP</label>
-      <input id="otp" value="20160313versUSE3231R4ZHbk23U4xKMgkRZ12QrLk0uHxGdvuSkeWr46ijNdcdr">
+      <input id="otp" value="20160313versUSE3231zUR6vtrYHuid5DHsw4vWdK1sIxG4TysdVPL5IPKwRsGKt">
       <label>playbackInfo</label>
-      <input id="playbackInfo" value="eyJ2aWRlb0lkIjoiNjdhYzkyNWVhNDQyNDlkOGE1ZjcwN2M2OTkzNzg2Y2EifQ==">
+      <input id="playbackInfo" value="eyJ2aWRlb0lkIjoiNzRiZjY4YzBiNWQ1NDIwZWI5OTYzZDc1MGU2ZmRhYzYifQ==">
       <label>Referer</label>
       <input id="referer" value="https://bassthalk.com/">
       <label>CDM</label>
@@ -287,8 +352,18 @@ app.get('/', (req, res) => {
       <div id="extRes" class="res"></div>
     </div>
 
+    <div class="card full">
+      <h2>3. مشغل الفيديو (VdoCipher الرسمي)</h2>
+      <p class="note">بيفتح المشغل الرسمي بنفس الـ OTP. لو الـ OTP لسه صالح هتشوف الفيديو يشتغل هنا.</p>
+      <button onclick="loadPlayer()">تشغيل الفيديو في المشغل</button>
+      <div id="playerWrap" style="margin-top:12px;background:#000;border-radius:10px;overflow:hidden;aspect-ratio:16/9;display:none">
+        <iframe id="playerFrame" style="width:100%;height:100%;border:0" allow="encrypted-media *; autoplay *; fullscreen *" allowfullscreen></iframe>
+      </div>
+      <div id="playRes" class="res"></div>
+    </div>
+
     <div class="card">
-      <h2>3. تحميل الفيديو</h2>
+      <h2>4. تحميل الفيديو</h2>
       <label>MPD URL</label>
       <input id="mpd">
       <label>Keys (كل سطر KID:KEY)</label>
@@ -300,7 +375,7 @@ app.get('/', (req, res) => {
     </div>
 
     <div class="card">
-      <h2>4. الملفات</h2>
+      <h2>5. الملفات</h2>
       <button class="sec" onclick="listDl()">تحديث</button>
       <div id="dlList" class="note" style="margin-top:10px"></div>
     </div>
@@ -342,6 +417,17 @@ async function doExtract(){
   const d = await r.json();
   show('extRes', d, r.ok);
   if(d.mpd) document.getElementById('mpd').value = d.mpd;
+}
+function loadPlayer(){
+  const o = otp.value.trim();
+  const p = playbackInfo.value.trim();
+  if(!o || !p) return alert('OTP و playbackInfo مطلوبين');
+  const url = 'https://player.vdocipher.com/v2/?otp=' + encodeURIComponent(o) + '&playbackInfo=' + encodeURIComponent(p);
+  const wrap = document.getElementById('playerWrap');
+  const frame = document.getElementById('playerFrame');
+  frame.src = url;
+  wrap.style.display = 'block';
+  show('playRes', { playing: true, url }, true);
 }
 async function doDownload(){
   const keys = keys.value.trim().split('\\n').map(l=>l.trim()).filter(Boolean);
