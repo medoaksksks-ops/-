@@ -1,6 +1,12 @@
 /*
  * Drosak App API + HLS Proxy
- * الإصدار v2.0.0
+ * الإصدار v2.1.0
+ *
+ * الجديد في v2.1.0:
+ *  - الداتا (المواد/المدرسين/الفصول/المحاضرات/تفاصيل المحاضرة) بتتحفظ في Firebase (FIREBASE_URL) وبتتقدّم منه على طول.
+ *    المصدر بيتكلّم معاه بس لو الداتا مش موجودة أو المستخدم داس «تحديث» (?refresh=1) لنفس الداتا دي بس.
+ *    لو المصدر وقع بيفضل الموقع شغال بآخر نسخة محفوظة (_source: firebase/stale).
+ *  - حماية: تحديث نفس الداتا مش أسرع من مرة كل 20 ثانية مهما كان عدد اللي داسوا تحديث.
  *
  * الجديد في v2.0.0:
  *  - جلسة مشتركة: لو أكتر من مستخدم طلبوا نفس المحاضرة/الجزء في نفس الوقت (أو خلال 10 دقايق)
@@ -16,7 +22,8 @@ const express = require('express');
 const http = require('node:http');
 const { spawn, spawnSync } = require('node:child_process');
 
-const VERSION = '2.0.0';
+const VERSION = '2.2.0';
+const crypto = require('node:crypto');
 const app = express();
 const PORT = process.env.PORT || 3000;
 
@@ -24,7 +31,7 @@ const BASE_ORIGIN = process.env.UPSTREAM_ORIGIN || 'https://drosak-app.pages.dev
 const EMBED_REFERER = process.env.EMBED_REFERER || 'https://vidmoly.biz/';
 // مهم: الأفضل تحط الكوكي في متغير DROSAK_COOKIE على Railway وتشيل القيمة الافتراضية دي من الكود.
 const DEFAULT_COOKIE =
-  'dd=9f09b494925579a295ced39436fcd73bceea; ds=eyJzIjoiMDdhN2VkNzc4OTIyZDZhNWRmMjEyOWNmOTE3YSIsImQiOiI5ZjA5YjQ5NDkyNTU3OWEyOTVjZWQzOTQzNmZjZDczYmNlZWEiLCJrIjowLCJpIjoxNzk4MzcyMTQ2NDQ3LCJlIjoxNzk4NDE1MzQ2NDQ3LCJuIjoiOGM1ZTMxOTg0MDQ0In0.2fMQZg3xoH3kYgkQIKSMOWiNBGDowKOETmHglRRNDxk';
+  'dd=9f09b494925579a295ced39436fcd73bceea; ds=eyJzIjoiMDdhN2VkNzc4OTIyZDZhNWRmMjEyOWNmOTE3YSIsImQiOiI5ZjA5YjQ5NDkyNTU3OWEyOTVjZWQzOTQzNmZjZDczYmNlZWEiLCJrIjowLCJpIjoxNzk4Mzc2MDY1NDYzLCJlIjoxNzk4NDE5MjY1NDYzLCJuIjoiNTM3MmIxMTdjZTU0In0.LDsZrgIb-CcoDn3gkOBBmP0iu7M5qhEhEwN_J7dqPco;
 const COOKIE_HEADER = process.env.DROSAK_COOKIE || DEFAULT_COOKIE;
 
 const BASE_HEADERS = {
@@ -42,6 +49,8 @@ const BASE_HEADERS = {
   cookie: COOKIE_HEADER
 };
 
+let muxjs = null; try { muxjs = require('mux.js'); } catch { /* اختياري: npm i mux.js */ }
+const HAS_MUX = !!(muxjs && muxjs.mp4 && muxjs.mp4.Transmuxer);
 const HAS_FFMPEG = (() => {
   try { return spawnSync('ffmpeg', ['-version'], { stdio: 'ignore' }).status === 0; } catch { return false; }
 })();
@@ -54,6 +63,8 @@ app.use((req, res, next) => {
   res.setHeader('Access-Control-Expose-Headers', '*');
   res.setHeader('Access-Control-Max-Age', '86400');
   res.setHeader('X-Server-Version', VERSION);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'no-referrer');
   if (req.method === 'OPTIONS') return res.status(204).end();
   next();
 });
@@ -122,20 +133,56 @@ async function drosakFetch(pathWithQuery, options = {}) {
   });
 }
 
-async function cachedGet(cacheKey, pathWithQuery, forceRefresh = false, ttl = TTL_MS) {
+// ---------- Firebase (تخزين دايم للداتا) ----------
+const FB = String(process.env.FIREBASE_URL || '').replace(/\/+$/, '');
+const FB_AUTH = process.env.FIREBASE_AUTH || '';
+const FB_ROOT = process.env.FIREBASE_ROOT || 'drosak';
+const fbPath = (k) => `${FB_ROOT}/${crypto.createHash('sha1').update(k).digest('hex')}`;
+const fbUrl = (p) => `${FB}/${p}.json${FB_AUTH ? `?auth=${encodeURIComponent(FB_AUTH)}` : ''}`;
+async function fbGet(k) {
+  if (!FB) return null;
+  try {
+    const r = await fetch(fbUrl(fbPath(k)), { signal: AbortSignal.timeout(8000) });
+    if (!r.ok) return null;
+    const j = await r.json();
+    return j && j.data ? j : null;
+  } catch { return null; }
+}
+function fbPut(k, data) {
+  if (!FB) return;
+  fetch(fbUrl(fbPath(k)), { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ k, at: Date.now(), data }), signal: AbortSignal.timeout(15000) })
+    .catch((e) => console.warn('firebase put failed:', e.message));
+}
+const lastRefresh = new Map(); // key -> وقت آخر تحديث من المصدر
+const REFRESH_GAP_MS = Number(process.env.REFRESH_GAP_SEC || 20) * 1000;
+const meta = (data, source, at) => ({ ...data, _source: source, _fetchedAt: at || null });
+
+// persist=true: الداتا بتتحفظ في Firebase وبتتقدّم منه. refresh=1 بيحدّثها من المصدر (لنفس المفتاح بس).
+async function cachedGet(cacheKey, pathWithQuery, forceRefresh = false, ttl = TTL_MS, persist = false) {
   const now = Date.now();
   const hit = cache.get(cacheKey);
-  if (!forceRefresh && hit && hit.expiresAt > now) return hit.data;
-  try {
-    return await once('get:' + cacheKey, async () => {
+  const gapOk = !lastRefresh.has(cacheKey) || now - lastRefresh.get(cacheKey) > REFRESH_GAP_MS;
+  const mustFetch = forceRefresh && (gapOk || !hit);
+  if (hit && hit.expiresAt > now && !mustFetch) return persist ? meta(hit.data, hit.src || 'memory', hit.at) : hit.data;
+  return once('get:' + cacheKey, async () => {
+    let stored = null;
+    if (persist && !mustFetch) {
+      stored = await fbGet(cacheKey);
+      if (stored) { cache.set(cacheKey, { expiresAt: Date.now() + ttl, data: stored.data, src: 'firebase', at: stored.at }); return meta(stored.data, 'firebase', stored.at); }
+    }
+    try {
+      lastRefresh.set(cacheKey, Date.now());
       const data = await drosakFetch(pathWithQuery, { method: 'GET' });
-      cache.set(cacheKey, { expiresAt: Date.now() + ttl, data });
-      return data;
-    });
-  } catch (e) {
-    if (hit && hit.expiresAt + STALE_MS > now) return hit.data; // المصدر واقع: نرجّع القديم
-    throw e;
-  }
+      const at = Date.now();
+      cache.set(cacheKey, { expiresAt: at + ttl, data, src: 'upstream', at });
+      if (persist) fbPut(cacheKey, data);
+      return persist ? meta(data, 'upstream', at) : data;
+    } catch (e) {
+      if (persist) { stored = stored || (await fbGet(cacheKey)); if (stored) return meta(stored.data, 'stale', stored.at); }
+      if (hit && hit.expiresAt + STALE_MS > Date.now()) return persist ? meta(hit.data, 'stale', hit.at) : hit.data;
+      throw e;
+    }
+  });
 }
 
 // ---------- كاش المحتوى (playlists + مقاطع) في الذاكرة ----------
@@ -272,7 +319,8 @@ async function getPlaySession(lesson_id, part, extractHls = true, refresh = fals
   if (!refresh && hit && hit.expiresAt > Date.now()) return { ...hit.data, shared: true };
 
   return once(cacheKey, async () => {
-    const playData = await drosakFetch('/api/play', { method: 'POST', body: JSON.stringify({ lesson_id, part }) });
+    const fixed = !refresh && fixedLinks.get(`${lesson_id}:${part}`);
+    const playData = fixed ? { ok: true, url: fixed.url, part, kind: 'embed' } : await drosakFetch('/api/play', { method: 'POST', body: JSON.stringify({ lesson_id, part }) });
     let resolvedUrl = playData?.url || '';
     if (!resolvedUrl && playData?.token) {
       const resolved = await cachedGet(`resolve:${playData.token}`, `/api/resolve/${encodeURIComponent(playData.token)}`, refresh, PLAY_TTL_MS);
@@ -300,11 +348,134 @@ async function getPlaySession(lesson_id, part, extractHls = true, refresh = fals
   });
 }
 
-// ---------- مسارات التصفح ----------
 const wrap = (fn) => async (req, res) => { try { await fn(req, res); } catch (err) { if (!res.headersSent) res.status(err.status && err.status < 600 ? 502 : 502).json({ ok: false, error: err.message }); else res.end(); } };
+// ---------- سحب مادة كاملة وتخزين رابط كل فيديو الثابت في Firebase ----------
+// الرابط الثابت = اللي بيرجع من /api/play بالشكل {"ok":true,"url":"https://vidmoly.biz/embed-xxxx.html"}
+const PULL_SECRET = process.env.PULL_SECRET || '';
+const PULL_ROOT = `${FB_ROOT}_pull`;
+const fixedLinks = new Map();        // "lessonId:part" -> { url, at }
+const pullTrees = new Map();         // subject -> tree
+const pullJobs = new Map();          // subject -> حالة الشغل
+const fbKey = (x) => String(x).replace(/[.$#\[\]\/]/g, '_');
+const subjKey = (subject) => crypto.createHash('sha1').update(String(subject)).digest('hex').slice(0, 16);
+const fbReq = (path, method, body) => fetch(`${FB}/${path}.json${FB_AUTH ? `?auth=${encodeURIComponent(FB_AUTH)}` : ''}`, { method, headers: { 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(20000) });
+async function loadPulled() {
+  if (!FB) return;
+  try {
+    const r = await fbReq(PULL_ROOT, 'GET'); if (!r.ok) return; const j = await r.json(); if (!j) return;
+    for (const sj of Object.values(j)) {
+      if (sj.tree && sj.subject) pullTrees.set(sj.subject, sj.tree);
+      for (const [k, v] of Object.entries(sj.videos || {})) if (v && v.url) fixedLinks.set(v.key || k, { url: v.url, at: v.at });
+    }
+    console.log(`loaded ${fixedLinks.size} stored video links from firebase`);
+  } catch (e) { console.warn('loadPulled failed:', e.message); }
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function runPull(subject, job) {
+  const delay = Number(process.env.PULL_DELAY_MS || 250), CONC = Math.min(4, Number(process.env.PULL_CONC || 2));
+  const tree = { subject, teachers: [] }, pending = [], sk = subjKey(subject);
+  try {
+    const t = await cachedGet(`teachers:${subject}`, `/api/nav/teachers?subject=${encodeURIComponent(subject)}`, true, TTL_MS, true);
+    for (const te of (t.teachers || [])) {
+      const tn = { id: te.id, name: te.name, chapters: [] }; tree.teachers.push(tn);
+      const c = await cachedGet(`chapters:${subject}:${te.id}`, `/api/nav/chapters?subject=${encodeURIComponent(subject)}&teacher=${encodeURIComponent(te.id)}`, true, TTL_MS, true);
+      const chs = (c.groups || []).flatMap((g) => g.chapters || []).concat(c.chapters || []);
+      for (const ch of chs) {
+        const cn = { id: ch.id, title: ch.title || ch.name, lessons: [] }; tn.chapters.push(cn);
+        const l = await cachedGet(`lessons:${ch.id}`, `/api/nav/lessons?chapter=${encodeURIComponent(ch.id)}`, true, TTL_MS, true);
+        for (const le of (l.lessons || [])) { const ln = { id: le.id, title: le.title, parts: [] }; cn.lessons.push(ln); pending.push(ln); }
+        await sleep(delay);
+      }
+    }
+    job.total = pending.length; let idx = 0;
+    const worker = async () => {
+      while (idx < pending.length && !job.cancel) {
+        const ln = pending[idx++];
+        try {
+          const d = await cachedGet(`lesson:${ln.id}`, `/api/lesson?id=${encodeURIComponent(ln.id)}`, true, TTL_MS, true);
+          const parts = (d.parts || []).filter((x) => !x.dead);
+          const batch = {};
+          for (const pt of parts) {
+            const key = `${ln.id}:${pt.i}`;
+            let fx = fixedLinks.get(key);
+            if (!fx) {
+              const ps = await getPlaySession(ln.id, pt.i, false, true);
+              if (ps && ps.url) { fx = { url: ps.url, at: Date.now() }; fixedLinks.set(key, fx); }
+              await sleep(delay);
+            }
+            if (fx) { ln.parts.push({ i: pt.i, name: pt.name || '', url: fx.url }); batch[fbKey(key)] = { key, url: fx.url, at: fx.at }; job.videos++; }
+            else job.failed++;
+          }
+          if (FB && Object.keys(batch).length) await fbReq(`${PULL_ROOT}/${sk}/videos`, 'PATCH', batch).catch(() => {});
+        } catch (e) { job.failed++; job.lastError = e.message; }
+        job.done++;
+      }
+    };
+    await Promise.all(Array.from({ length: CONC }, worker));
+    pullTrees.set(subject, tree);
+    if (FB) await fbReq(`${PULL_ROOT}/${sk}`, 'PATCH', { subject, tree, at: Date.now() }).catch(() => {});
+    job.status = job.cancel ? 'cancelled' : 'done';
+  } catch (e) { job.status = 'error'; job.error = e.message; }
+  job.finishedAt = Date.now();
+}
+// الأدمن = حساب المالك في ماي تيوب (التوكن بيتراجع مع سيرفر ماي تيوب نفسه، من غير أي متغير جديد). PULL_SECRET اختياري.
+const AUTH_ORIGIN = process.env.AUTH_ORIGIN || 'https://web-production-fc57f0b5.up.railway.app';
+const ownerCache = new Map();
+async function isOwnerReq(req) {
+  const sec = String(req.headers['x-pull-secret'] || req.query.key || '');
+  if (PULL_SECRET && sec.length === PULL_SECRET.length && crypto.timingSafeEqual(Buffer.from(sec), Buffer.from(PULL_SECRET))) return true;
+  const tk = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
+  if (!/^[a-f0-9]{64}$/.test(tk)) return false;
+  const ck = crypto.createHash('sha1').update(tk).digest('hex'), hit = ownerCache.get(ck);
+  if (hit && hit.exp > Date.now()) return hit.ok;
+  let ok = false;
+  try { const r = await fetch(`${AUTH_ORIGIN}/admin/whoami`, { headers: { authorization: `Bearer ${tk}` }, signal: AbortSignal.timeout(8000) }); ok = r.ok; } catch { return false; }
+  ownerCache.set(ck, { ok, exp: Date.now() + 60000 }); if (ownerCache.size > 200) ownerCache.clear();
+  return ok;
+}
+app.get('/api/admin/check', wrap(async (req, res) => res.json({ ok: true, owner: await isOwnerReq(req), firebase: !!FB, mp4: HAS_FFMPEG || HAS_MUX })));
+const pullAuthOld = (req, res) => {
+  if (!PULL_SECRET) { res.status(403).json({ ok: false, error: 'السحب مقفول: ضيف PULL_SECRET في متغيرات Railway' }); return false; }
+  const given = String(req.headers['x-pull-secret'] || req.query.key || '');
+  const a = Buffer.from(given), b = Buffer.from(PULL_SECRET);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) { res.status(401).json({ ok: false, error: 'السر غلط' }); return false; }
+  return true;
+};
+// POST /api/pull?subject=الأحياء   (header x-pull-secret) — بيبدأ السحب في الخلفية
+const pullStart = wrap(async (req, res) => {
+  if (!(await isOwnerReq(req))) return res.status(403).json({ ok: false, error: 'للأدمن بس: سجّل دخول بحساب الأدمن في ماي تيوب' });
+  const subject = String(req.query.subject || req.body?.subject || '').trim();
+  if (!subject) return res.status(400).json({ ok: false, error: 'subject مطلوب' });
+  const old = pullJobs.get(subject);
+  if (old && old.status === 'running') return res.json({ ok: true, job: old, note: 'شغّال بالفعل' });
+  const job = { status: 'running', startedAt: Date.now(), total: 0, done: 0, videos: 0, failed: 0 };
+  pullJobs.set(subject, job); runPull(subject, job);
+  res.status(202).json({ ok: true, job, statusUrl: `/api/pull/status?subject=${encodeURIComponent(subject)}` });
+});
+app.post('/api/pull', pullStart);
+app.get('/api/pull', pullStart);
+app.get('/api/pull/status', wrap(async (req, res) => {
+  const subject = String(req.query.subject || '').trim();
+  if (!subject) return res.json({ ok: true, jobs: Object.fromEntries(pullJobs), stored: [...pullTrees.keys()], links: fixedLinks.size });
+  res.json({ ok: true, job: pullJobs.get(subject) || null, stored: pullTrees.has(subject), links: fixedLinks.size });
+}));
+// الداتا المخزّنة (من غير ما نكلّم المصدر)
+app.get('/api/stored', wrap(async (req, res) => {
+  const subject = String(req.query.subject || '').trim();
+  if (!subject) return res.json({ ok: true, subjects: [...pullTrees.keys()], links: fixedLinks.size });
+  const tree = pullTrees.get(subject); if (!tree) return res.status(404).json({ ok: false, error: 'المادة دي لسه ما اتسحبتش' });
+  res.json({ ok: true, ...tree });
+}));
+app.get('/api/stored/link', wrap(async (req, res) => {
+  const fx = fixedLinks.get(`${String(req.query.lesson_id || '')}:${Number(req.query.part || 1)}`);
+  if (!fx) return res.status(404).json({ ok: false, error: 'مفيش رابط محفوظ للجزء ده' });
+  res.json({ ok: true, url: fx.url });
+}));
+
+// ---------- مسارات التصفح ----------
 
 app.get('/api/nav/subjects', wrap(async (req, res) => {
-  const raw = await cachedGet('subjects', '/api/nav/subjects', req.query.refresh === '1');
+  const raw = await cachedGet('subjects', '/api/nav/subjects', req.query.refresh === '1', TTL_MS, true);
   const subjects = Array.isArray(raw?.subjects) ? raw.subjects.map((s) => ({ ...s, imageUrl: resolveUrl(s.image) })) : [];
   res.json({ ...raw, subjects });
 }));
@@ -312,7 +483,7 @@ app.get('/api/nav/subjects', wrap(async (req, res) => {
 app.get('/api/nav/teachers', wrap(async (req, res) => {
   const subject = String(req.query.subject || '').trim();
   if (!subject) return res.status(400).json({ ok: false, error: 'subject مطلوب' });
-  const raw = await cachedGet(`teachers:${subject}`, `/api/nav/teachers?subject=${encodeURIComponent(subject)}`, req.query.refresh === '1');
+  const raw = await cachedGet(`teachers:${subject}`, `/api/nav/teachers?subject=${encodeURIComponent(subject)}`, req.query.refresh === '1', TTL_MS, true);
   const teachers = Array.isArray(raw?.teachers) ? raw.teachers.map((t) => ({ ...t, imageUrl: resolveUrl(t.image) })) : [];
   res.json({ ...raw, teachers });
 }));
@@ -324,7 +495,7 @@ app.get('/api/nav/chapters', wrap(async (req, res) => {
   const raw = await cachedGet(
     `chapters:${subject}:${teacher}`,
     `/api/nav/chapters?subject=${encodeURIComponent(subject)}&teacher=${encodeURIComponent(teacher)}`,
-    req.query.refresh === '1'
+    req.query.refresh === '1', TTL_MS, true
   );
   const groups = Array.isArray(raw?.groups)
     ? raw.groups.map((g) => ({
@@ -341,7 +512,7 @@ app.get('/api/nav/chapters', wrap(async (req, res) => {
 app.get('/api/nav/lessons', wrap(async (req, res) => {
   const chapter = String(req.query.chapter || '').trim();
   if (!chapter) return res.status(400).json({ ok: false, error: 'chapter مطلوب' });
-  const raw = await cachedGet(`lessons:${chapter}`, `/api/nav/lessons?chapter=${encodeURIComponent(chapter)}`, req.query.refresh === '1');
+  const raw = await cachedGet(`lessons:${chapter}`, `/api/nav/lessons?chapter=${encodeURIComponent(chapter)}`, req.query.refresh === '1', TTL_MS, true);
   const lessons = Array.isArray(raw?.lessons)
     ? raw.lessons.map((l) => ({ ...l, chapterImageUrl: resolveUrl(l.ci), subjectImageUrl: resolveUrl(l.si) }))
     : [];
@@ -351,7 +522,7 @@ app.get('/api/nav/lessons', wrap(async (req, res) => {
 app.get('/api/lesson', wrap(async (req, res) => {
   const id = String(req.query.id || '').trim();
   if (!id) return res.status(400).json({ ok: false, error: 'id مطلوب' });
-  res.json(await cachedGet(`lesson:${id}`, `/api/lesson?id=${encodeURIComponent(id)}`, req.query.refresh === '1'));
+  res.json(await cachedGet(`lesson:${id}`, `/api/lesson?id=${encodeURIComponent(id)}`, req.query.refresh === '1', TTL_MS, true));
 }));
 
 app.get('/api/resolve/:token', wrap(async (req, res) => {
@@ -421,15 +592,22 @@ app.get('/api/download', async (req, res) => {
     for (const line of plText.split(/\r?\n/)) { const t = line.trim(); if (t && !t.startsWith('#')) segs.push(new URL(t, plUrl).toString()); }
     if (!segs.length) throw new Error('مفيش مقاطع');
 
-    const wantMp4 = String(req.query.format || (HAS_FFMPEG ? 'mp4' : 'ts')).toLowerCase() === 'mp4' && HAS_FFMPEG;
+    const fmt = String(req.query.format || 'mp4').toLowerCase();
+    const useFF = fmt === 'mp4' && HAS_FFMPEG, useMux = fmt === 'mp4' && !HAS_FFMPEG && HAS_MUX;
+    if (fmt === 'mp4' && !useFF && !useMux) return res.status(501).json({ ok: false, error: 'السيرفر مش قادر يحوّل لـ MP4: ضيف ffmpeg (NIXPACKS_PKGS=ffmpeg) أو mux.js في package.json. وممكن تحمّل صيغة ts بـ format=ts' });
+    const wantMp4 = useFF || useMux;
     const name = String(req.query.name || `lesson-${lesson_id}-p${part}`).replace(/[\\/:*?"<>|\r\n]+/g, ' ').trim().slice(0, 90) || 'lecture';
     const ext = wantMp4 ? 'mp4' : 'ts';
     res.setHeader('Content-Type', wantMp4 ? 'video/mp4' : 'video/mp2t');
     res.setHeader('Content-Disposition', `attachment; filename="lecture.${ext}"; filename*=UTF-8''${encodeURIComponent(name)}.${ext}`);
     res.setHeader('Cache-Control', 'no-store');
 
-    let sink = res, ff = null;
-    if (wantMp4) {
+    let sink = res, ff = null, tx = null, txInit = false;
+    if (useMux) {
+      tx = new muxjs.mp4.Transmuxer({ keepOriginalTimestamps: false });
+      tx.on('data', (sg) => { if (!txInit) { res.write(Buffer.from(sg.initSegment)); txInit = true; } res.write(Buffer.from(sg.data)); });
+      sink = { write: (b) => { tx.push(new Uint8Array(b.buffer, b.byteOffset, b.length)); tx.flush(); return true; }, end: () => res.end(), once: () => {} };
+    } else if (useFF) {
       // remux فقط (من غير إعادة ترميز): بيضبط المدة والـ timestamps صح
       ff = spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-i', 'pipe:0', '-c', 'copy', '-bsf:a', 'aac_adtstoasc', '-movflags', 'frag_keyframe+empty_moov+default_base_moof', '-f', 'mp4', 'pipe:1'], { stdio: ['pipe', 'pipe', 'ignore'] });
       ff.stdout.pipe(res);
@@ -451,11 +629,30 @@ app.get('/api/download', async (req, res) => {
       }
     };
     await Promise.all(Array.from({ length: CONC }, worker));
-    if (wantMp4) ff.stdin.end(); else res.end();
+    if (useFF) ff.stdin.end(); else res.end();
   } catch (err) {
     if (!res.headersSent) res.status(502).json({ ok: false, error: err.message });
     else res.end();
   }
+});
+
+// ---------- صفحة مشغّل (للفتح في نافذة جديدة) ----------
+app.get('/player', (req, res) => {
+  const lid = String(req.query.lesson_id || ''), part = Math.max(1, Number(req.query.part || 1) || 1), title = String(req.query.title || 'محاضرة').slice(0, 120);
+  const esc = (x) => String(x).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; style-src 'unsafe-inline'; media-src 'self' blob:; connect-src 'self'; img-src data:");
+  res.send(`<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)}</title>
+<style>html,body{margin:0;height:100%;background:#000;color:#ddd;font-family:system-ui,sans-serif}video{width:100%;height:100%;background:#000}#m{position:fixed;inset:0;display:grid;place-items:center;text-align:center;padding:20px;pointer-events:none}small{position:fixed;bottom:4px;left:8px;opacity:.4;font-size:10px}</style></head>
+<body><video id="v" controls autoplay playsinline></video><div id="m">جاري التحميل...</div><small>player v${VERSION}</small>
+<script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.8/dist/hls.min.js"></script>
+<script>
+(async()=>{const v=document.getElementById('v'),m=document.getElementById('m'),say=t=>{m.textContent=t;m.style.display=t?'grid':'none'};
+try{const r=await fetch('/api/play',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({lesson_id:${JSON.stringify(lid)},part:${part}})});const j=await r.json();
+if(!j.ok)throw new Error(j.error||'فشل');const u=j.proxyMasterUrl;if(!u)throw new Error('مفيش HLS للجزء ده');
+if(v.canPlayType('application/vnd.apple.mpegurl')){v.src=u}else if(window.Hls&&Hls.isSupported()){const h=new Hls();h.loadSource(u);h.attachMedia(v);h.on(Hls.Events.ERROR,(e,d)=>{if(d.fatal)say('الفيديو مرضيش يشتغل. حدّث الصفحة.')})}else throw new Error('المتصفح مش بيدعم HLS');
+v.addEventListener('playing',()=>say(''))}catch(e){say(e.message||'حصلت مشكلة')}})();
+</script></body></html>`);
 });
 
 app.get('/', (req, res) => {
@@ -464,6 +661,11 @@ app.get('/', (req, res) => {
     version: VERSION,
     upstream: BASE_ORIGIN,
     ffmpeg: HAS_FFMPEG,
+    mux: HAS_MUX,
+    mp4: HAS_FFMPEG || HAS_MUX,
+    pull: true,
+    storedLinks: fixedLinks.size,
+    firebase: !!FB,
     cache: { entries: cache.size, mediaEntries: media.size, mediaMB: Math.round(mediaBytes / 1048576), inflight: inflight.size },
     endpoints: [
       'GET /api/nav/subjects',
@@ -474,11 +676,17 @@ app.get('/', (req, res) => {
       'GET /api/resolve/:token',
       'POST /api/play',
       'GET /api/hls-proxy?url=...',
-      'GET /api/download?lesson_id=...&part=1&quality=720&format=mp4|ts'
+      'GET /api/download?lesson_id=...&part=1&quality=720&format=mp4|ts',
+      'GET /player?lesson_id=...&part=1',
+      'POST /api/pull?subject=...  (x-pull-secret)',
+      'GET /api/pull/status?subject=...',
+      'GET /api/stored?subject=...',
+      'GET /api/stored/link?lesson_id=...&part=1'
     ]
   });
 });
 
+loadPulled();
 http.createServer(app).listen(PORT, () => {
   console.log(`Drosak App API + HLS Proxy v${VERSION} running on port ${PORT} (ffmpeg: ${HAS_FFMPEG})`);
 });
