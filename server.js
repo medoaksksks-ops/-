@@ -24,7 +24,7 @@ const BASE_ORIGIN = process.env.UPSTREAM_ORIGIN || 'https://drosak-app.pages.dev
 const EMBED_REFERER = process.env.EMBED_REFERER || 'https://vidmoly.biz/';
 // مهم: الأفضل تحط الكوكي في متغير DROSAK_COOKIE على Railway وتشيل القيمة الافتراضية دي من الكود.
 const DEFAULT_COOKIE =
-  'dd=9f09b494925579a295ced39436fcd73bceea; ds=eyJzIjoiMDdhN2VkNzc4OTIyZDZhNWRmMjEyOWNmOTE3YSIsImQiOiI5ZjA5YjQ5NDkyNTU3OWEyOTVjZWQzOTQzNmZjZDczYmNlZWEiLCJrIjowLCJpIjoxNzk4MzMwMTM0NTMzLCJlIjoxNzk4MzczMzM0NTMzLCJuIjoiYjQ2ZDQ5NGI5YTVjIn0.CAjM5iRovRaUcFAKNHvLyofWX8Uw6RS3C-Wq5OZJvXQ';
+  'dd=9f09b494925579a295ced39436fcd73bceea; ds=eyJzIjoiMDdhN2VkNzc4OTIyZDZhNWRmMjEyOWNmOTE3YSIsImQiOiI5ZjA5YjQ5NDkyNTU3OWEyOTVjZWQzOTQzNmZjZDczYmNlZWEiLCJrIjowLCJpIjoxNzk4MzcyMTQ2NDQ3LCJlIjoxNzk4NDE1MzQ2NDQ3LCJuIjoiOGM1ZTMxOTg0MDQ0In0.2fMQZg3xoH3kYgkQIKSMOWiNBGDowKOETmHglRRNDxk';
 const COOKIE_HEADER = process.env.DROSAK_COOKIE || DEFAULT_COOKIE;
 
 const BASE_HEADERS = {
