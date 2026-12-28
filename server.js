@@ -22,7 +22,7 @@ const express = require('express');
 const http = require('node:http');
 const { spawn, spawnSync } = require('node:child_process');
 
-const VERSION = '2.2.0';
+const VERSION = '2.4.0';
 const crypto = require('node:crypto');
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -31,7 +31,7 @@ const BASE_ORIGIN = process.env.UPSTREAM_ORIGIN || 'https://drosak-app.pages.dev
 const EMBED_REFERER = process.env.EMBED_REFERER || 'https://vidmoly.biz/';
 // مهم: الأفضل تحط الكوكي في متغير DROSAK_COOKIE على Railway وتشيل القيمة الافتراضية دي من الكود.
 const DEFAULT_COOKIE =
-  'dd=9f09b494925579a295ced39436fcd73bceea; ds=eyJzIjoiMDdhN2VkNzc4OTIyZDZhNWRmMjEyOWNmOTE3YSIsImQiOiI5ZjA5YjQ5NDkyNTU3OWEyOTVjZWQzOTQzNmZjZDczYmNlZWEiLCJrIjowLCJpIjoxNzk4Mzc2MDY1NDYzLCJlIjoxNzk4NDE5MjY1NDYzLCJuIjoiNTM3MmIxMTdjZTU0In0.LDsZrgIb-CcoDn3gkOBBmP0iu7M5qhEhEwN_J7dqPco';
+  'dd=9f09b494925579a295ced39436fcd73bceea; ds=eyJzIjoiMDdhN2VkNzc4OTIyZDZhNWRmMjEyOWNmOTE3YSIsImQiOiI5ZjA5YjQ5NDkyNTU3OWEyOTVjZWQzOTQzNmZjZDczYmNlZWEiLCJrIjowLCJpIjoxNzk4NDUwODE3NTk3LCJlIjoxNzk4NDk0MDE3NTk3LCJuIjoiNmQ4ZjUyMWQ4OWY3In0.pbUPoOu_DvXuvQe19eQ-8ZfFWw5EC_wIkYeCMblZA2k';
 const COOKIE_HEADER = process.env.DROSAK_COOKIE || DEFAULT_COOKIE;
 
 const BASE_HEADERS = {
@@ -319,13 +319,17 @@ async function getPlaySession(lesson_id, part, extractHls = true, refresh = fals
   if (!refresh && hit && hit.expiresAt > Date.now()) return { ...hit.data, shared: true };
 
   return once(cacheKey, async () => {
-    const fixed = !refresh && fixedLinks.get(`${lesson_id}:${part}`);
-    const playData = fixed ? { ok: true, url: fixed.url, part, kind: 'embed' } : await drosakFetch('/api/play', { method: 'POST', body: JSON.stringify({ lesson_id, part }) });
+    const fkey = `${lesson_id}:${part}`, fixed = !refresh && fixedLinks.get(fkey), stored = fixedLinks.get(fkey);
+    let playData = null, upErr = null;
+    if (fixed) playData = { ok: true, url: fixed.url, part, kind: 'embed' };
+    else { try { playData = await drosakFetch('/api/play', { method: 'POST', body: JSON.stringify({ lesson_id, part }) }); } catch (e) { upErr = e; } }
     let resolvedUrl = playData?.url || '';
     if (!resolvedUrl && playData?.token) {
-      const resolved = await cachedGet(`resolve:${playData.token}`, `/api/resolve/${encodeURIComponent(playData.token)}`, refresh, PLAY_TTL_MS);
-      resolvedUrl = resolved?.url || '';
+      try { const resolved = await cachedGet(`resolve:${playData.token}`, `/api/resolve/${encodeURIComponent(playData.token)}`, refresh, PLAY_TTL_MS); resolvedUrl = resolved?.url || ''; } catch (e) { upErr = upErr || e; }
     }
+    // v2.4.0: الجلسة/الكوكي خلصت؟ استخدم الرابط الجاهز المخزّن في قاعدة البيانات بدل ما يفشل
+    if (!resolvedUrl && stored && stored.url) { resolvedUrl = stored.url; playData = { ok: true, url: stored.url, part, kind: 'embed' }; }
+    else if (!resolvedUrl && upErr) throw upErr;
     let hls = { masterUrl: null, streams: [], duration: null };
     if (extractHls && resolvedUrl) {
       try { hls = await extractMasterM3u8FromEmbed(resolvedUrl); } catch { /* نرجع embedUrl */ }
@@ -365,58 +369,64 @@ async function loadPulled() {
     const r = await fbReq(PULL_ROOT, 'GET'); if (!r.ok) return; const j = await r.json(); if (!j) return;
     for (const sj of Object.values(j)) {
       if (sj.tree && sj.subject) pullTrees.set(sj.subject, sj.tree);
+      for (const k of Object.keys(sj.frozen || {})) frozenCh.add(String(k));
       for (const [k, v] of Object.entries(sj.videos || {})) if (v && v.url) fixedLinks.set(v.key || k, { url: v.url, at: v.at });
     }
     console.log(`loaded ${fixedLinks.size} stored video links from firebase`);
   } catch (e) { console.warn('loadPulled failed:', e.message); }
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-async function runPull(subject, job) {
-  const delay = Number(process.env.PULL_DELAY_MS || 250), CONC = Math.min(4, Number(process.env.PULL_CONC || 2));
-  const tree = { subject, teachers: [] }, pending = [], sk = subjKey(subject);
+const frozenCh = new Set();           // كورسات اتقفلت (خلصت ومش هتتحدّث تاني)
+let pullBusy = null;                  // سحب واحد بس في المرة عشان منضغطش على السيرفر التاني
+const chaptersOf = (c) => (c.groups || []).flatMap((g) => g.chapters || []).concat(c.chapters || []);
+// opts: { teacher, chapters:[ids], freeze, force }
+async function runPull(subject, job, opts = {}) {
+  const delay = Number(process.env.PULL_DELAY_MS || 700), CONC = Math.min(3, Number(process.env.PULL_CONC || 1));
+  const sk = subjKey(subject), tree = pullTrees.get(subject) || { subject, teachers: [] }, pending = [];
+  const want = opts.chapters && opts.chapters.length ? new Set(opts.chapters.map(String)) : null;
+  job.skipped = 0;
   try {
     const t = await cachedGet(`teachers:${subject}`, `/api/nav/teachers?subject=${encodeURIComponent(subject)}`, true, TTL_MS, true);
     for (const te of (t.teachers || [])) {
-      const tn = { id: te.id, name: te.name, chapters: [] }; tree.teachers.push(tn);
+      if (opts.teacher && String(te.id) !== String(opts.teacher)) continue;
+      let tn = tree.teachers.find((x) => String(x.id) === String(te.id)); if (!tn) { tn = { id: te.id, name: te.name, chapters: [] }; tree.teachers.push(tn); }
       const c = await cachedGet(`chapters:${subject}:${te.id}`, `/api/nav/chapters?subject=${encodeURIComponent(subject)}&teacher=${encodeURIComponent(te.id)}`, true, TTL_MS, true);
-      const chs = (c.groups || []).flatMap((g) => g.chapters || []).concat(c.chapters || []);
-      for (const ch of chs) {
-        const cn = { id: ch.id, title: ch.title || ch.name, lessons: [] }; tn.chapters.push(cn);
+      for (const ch of chaptersOf(c)) {
+        if (want && !want.has(String(ch.id))) continue;
+        if (!opts.force && frozenCh.has(String(ch.id))) { job.skipped++; continue; }
+        const cn = { id: ch.id, title: ch.title || ch.name, lessons: [], fail: 0 };
+        const i = tn.chapters.findIndex((x) => String(x.id) === String(ch.id)); if (i >= 0) tn.chapters[i] = cn; else tn.chapters.push(cn);
         const l = await cachedGet(`lessons:${ch.id}`, `/api/nav/lessons?chapter=${encodeURIComponent(ch.id)}`, true, TTL_MS, true);
-        for (const le of (l.lessons || [])) { const ln = { id: le.id, title: le.title, parts: [] }; cn.lessons.push(ln); pending.push(ln); }
+        for (const le of (l.lessons || [])) { const ln = { id: le.id, title: le.title, parts: [] }; cn.lessons.push(ln); pending.push({ ln, cn }); }
         await sleep(delay);
       }
     }
     job.total = pending.length; let idx = 0;
     const worker = async () => {
       while (idx < pending.length && !job.cancel) {
-        const ln = pending[idx++];
+        const { ln, cn } = pending[idx++];
         try {
           const d = await cachedGet(`lesson:${ln.id}`, `/api/lesson?id=${encodeURIComponent(ln.id)}`, true, TTL_MS, true);
-          const parts = (d.parts || []).filter((x) => !x.dead);
-          const batch = {};
+          const parts = (d.parts || []).filter((x) => !x.dead), batch = {};
           for (const pt of parts) {
-            const key = `${ln.id}:${pt.i}`;
-            let fx = fixedLinks.get(key);
-            if (!fx) {
-              const ps = await getPlaySession(ln.id, pt.i, false, true);
-              if (ps && ps.url) { fx = { url: ps.url, at: Date.now() }; fixedLinks.set(key, fx); }
-              await sleep(delay);
-            }
-            if (fx) { ln.parts.push({ i: pt.i, name: pt.name || '', url: fx.url }); batch[fbKey(key)] = { key, url: fx.url, at: fx.at }; job.videos++; }
-            else job.failed++;
+            const key = `${ln.id}:${pt.i}`; let fx = fixedLinks.get(key);
+            if (!fx) { const ps = await getPlaySession(ln.id, pt.i, false, true); if (ps && ps.url) { fx = { url: ps.url, at: Date.now() }; fixedLinks.set(key, fx); } await sleep(delay); }
+            if (fx) { ln.parts.push({ i: pt.i, name: pt.name || '', url: fx.url }); batch[fbKey(key)] = { key, url: fx.url, at: fx.at }; job.videos++; } else { job.failed++; cn.fail++; }
           }
           if (FB && Object.keys(batch).length) await fbReq(`${PULL_ROOT}/${sk}/videos`, 'PATCH', batch).catch(() => {});
-        } catch (e) { job.failed++; job.lastError = e.message; }
-        job.done++;
+        } catch (e) { job.failed++; cn.fail++; job.lastError = e.message; }
+        job.done++; await sleep(delay);
       }
     };
     await Promise.all(Array.from({ length: CONC }, worker));
     pullTrees.set(subject, tree);
+    const fr = {};
+    if (opts.freeze && !job.cancel) { const seen = new Set(); for (const { cn } of pending) { if (seen.has(cn.id)) continue; seen.add(cn.id); if (!cn.fail) { frozenCh.add(String(cn.id)); fr[fbKey(cn.id)] = 1; } } job.frozen = Object.keys(fr).length; }
     if (FB) await fbReq(`${PULL_ROOT}/${sk}`, 'PATCH', { subject, tree, at: Date.now() }).catch(() => {});
+    if (FB && Object.keys(fr).length) await fbReq(`${PULL_ROOT}/${sk}/frozen`, 'PATCH', fr).catch(() => {});
     job.status = job.cancel ? 'cancelled' : 'done';
   } catch (e) { job.status = 'error'; job.error = e.message; }
-  job.finishedAt = Date.now();
+  job.finishedAt = Date.now(); pullBusy = null;
 }
 // الأدمن = حساب المالك في ماي تيوب (التوكن بيتراجع مع سيرفر ماي تيوب نفسه، من غير أي متغير جديد). PULL_SECRET اختياري.
 const AUTH_ORIGIN = process.env.AUTH_ORIGIN || 'https://web-production-fc57f0b5.up.railway.app';
@@ -444,14 +454,27 @@ const pullAuthOld = (req, res) => {
 // POST /api/pull?subject=الأحياء   (header x-pull-secret) — بيبدأ السحب في الخلفية
 const pullStart = wrap(async (req, res) => {
   if (!(await isOwnerReq(req))) return res.status(403).json({ ok: false, error: 'للأدمن بس: سجّل دخول بحساب الأدمن في ماي تيوب' });
-  const subject = String(req.query.subject || req.body?.subject || '').trim();
+  const Q = Object.assign({}, req.query, req.body || {}), subject = String(Q.subject || '').trim();
   if (!subject) return res.status(400).json({ ok: false, error: 'subject مطلوب' });
-  const old = pullJobs.get(subject);
-  if (old && old.status === 'running') return res.json({ ok: true, job: old, note: 'شغّال بالفعل' });
-  const job = { status: 'running', startedAt: Date.now(), total: 0, done: 0, videos: 0, failed: 0 };
-  pullJobs.set(subject, job); runPull(subject, job);
+  if (pullBusy) return res.status(409).json({ ok: false, error: `فيه سحب شغّال دلوقتي (${pullBusy})، استنى لحد ما يخلص` });
+  const chapters = (Array.isArray(Q.chapters) ? Q.chapters : String(Q.chapters || '').split(',')).map((x) => String(x).trim()).filter(Boolean);
+  const opts = { teacher: Q.teacher ? String(Q.teacher) : '', chapters, freeze: String(Q.freeze || '') === '1' || Q.freeze === true, force: String(Q.force || '') === '1' || Q.force === true };
+  const job = { status: 'running', startedAt: Date.now(), total: 0, done: 0, videos: 0, failed: 0, opts };
+  pullJobs.set(subject, job); pullBusy = subject; runPull(subject, job, opts);
   res.status(202).json({ ok: true, job, statusUrl: `/api/pull/status?subject=${encodeURIComponent(subject)}` });
 });
+app.post('/api/pull/cancel', wrap(async (req, res) => { if (!(await isOwnerReq(req))) return res.status(403).json({ ok: false }); const j = pullBusy && pullJobs.get(pullBusy); if (j) j.cancel = true; res.json({ ok: true, cancelling: !!j }); }));
+app.get('/api/pull/teachers', wrap(async (req, res) => {   // المدرسين وكورساتهم وحالة كل كورس (للأدمن)
+  if (!(await isOwnerReq(req))) return res.status(403).json({ ok: false, error: 'للأدمن بس' });
+  const subject = String(req.query.subject || '').trim(); if (!subject) return res.status(400).json({ ok: false, error: 'subject مطلوب' });
+  const t = await cachedGet(`teachers:${subject}`, `/api/nav/teachers?subject=${encodeURIComponent(subject)}`, true, TTL_MS, true), tree = pullTrees.get(subject), out = [];
+  for (const te of (t.teachers || [])) {
+    const c = await cachedGet(`chapters:${subject}:${te.id}`, `/api/nav/chapters?subject=${encodeURIComponent(subject)}&teacher=${encodeURIComponent(te.id)}`, true, TTL_MS, true);
+    const tn = tree && tree.teachers.find((x) => String(x.id) === String(te.id));
+    out.push({ id: te.id, name: te.name, chapters: chaptersOf(c).map((ch) => { const st = tn && tn.chapters.find((x) => String(x.id) === String(ch.id)); return { id: ch.id, title: ch.title || ch.name, frozen: frozenCh.has(String(ch.id)), stored: st ? st.lessons.length : 0 }; }) });
+  }
+  res.json({ ok: true, teachers: out, busy: pullBusy });
+}));
 app.post('/api/pull', pullStart);
 app.get('/api/pull', pullStart);
 app.get('/api/pull/status', wrap(async (req, res) => {
