@@ -505,7 +505,7 @@ function readBody(req) {
   });
 }
 
-const PUBLIC_DIR = path.join(__dirname, 'public');
+const PUBLIC_DIR = __dirname;
 
 const server = http.createServer(async (req, res) => {
   let url;
